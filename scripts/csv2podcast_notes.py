@@ -41,6 +41,23 @@ SECTION_CATEGORY_MAPPINGS = {
 STORY_TYPE_COL = "Main Story or Lighting Round?"
 STORY_SECTION_COL = "Section"
 
+# Bullets allowed per merged story family, keyed by is_main_story.
+MERGE_BULLET_LIMITS = {True: 8, False: 4}
+
+MERGE_SYSTEM = """You condense prep notes for the podcast Last Week in AI, where the hosts talk through AI news stories.
+
+You get one STORY FAMILY: a lead article's bullet summary, plus bullet summaries of related articles covering the same event. Merge them into ONE de-duplicated bullet list.
+
+Rules:
+- At most {n} bullets. Fewer is better. Each bullet at most 2 sentences.
+- Merge duplicates ruthlessly. The related articles mostly restate the lead; keep each fact once.
+- Keep concrete specifics: numbers, dates, names, dollar figures, benchmark scores, percentages. Drop background, implications, analyst colour and repetition.
+- Where a fact appears in only one of the related articles and adds something real, keep it.
+- If two sources give CONFLICTING dates or numbers for the same fact, use the one that appears in more sources and append " (sources differ: X vs Y)" to that bullet.
+- An input may say its own article was paywalled and that it drew on other coverage. Do not repeat that disclaimer; just use the facts, and if such a fact is the ONLY source for a claim, append " (unverified)".
+- Output the bullet list only: lines starting with "- ", no heading, no preamble, no bold.
+"""
+
 def summarize_article(url, title=None, lighting_round_story=False, save_image=False):
     """Generate a bullet point summary of a news article or research paper."""
     download_failed = False
@@ -117,12 +134,6 @@ def strip_leading_heading(summary):
     return '\n'.join(lines).strip()
 
 
-def indent_lines(text, spaces=4):
-    """Indent every non-empty line of text by the given number of spaces."""
-    pad = ' ' * spaces
-    return '\n'.join(pad + line if line.strip() else line for line in text.split('\n'))
-
-
 def process_related_articles(related_articles_str):
     """Fetch and summarize related (sub-)stories from a comma-separated URL string.
 
@@ -191,11 +202,10 @@ def build_summaries(articles_map, categories):
         parts.append(f'#### [{name}]({url})\n\n')
         parts.append(strip_leading_heading(summary))
         parts.append('\n\n')
-        # Nest each related story as an indented substory of the main story.
-        for related in related_articles:
-            parts.append(f'  - Related substory: [{related["title"]}]({related["url"]})\n')
-            parts.append(indent_lines(strip_leading_heading(related['summary']), spaces=4))
-            parts.append('\n\n')
+        # The related articles are merged into the bullets above, so list them as links only.
+        if related_articles:
+            links = ' - '.join(f'[{r["title"]}]({r["url"]})' for r in related_articles)
+            parts.append(f'  Related: {links}\n\n')
 
     for category in categories:
         main_stories, lighting_stories = articles_map[category]
@@ -213,6 +223,26 @@ def build_summaries(articles_map, categories):
                 append_story(name, url, summary, related_articles)
 
     return ''.join(parts)
+
+
+def merge_story_family(title, main_summary, related_articles, is_main_story):
+    """Merge a lead summary and its related-article summaries into one bullet list.
+
+    Returns the merged bullets, or the un-merged lead summary if the call fails.
+    """
+    limit = MERGE_BULLET_LIMITS[is_main_story]
+    parts = [f'LEAD ARTICLE: {title}\n{strip_leading_heading(main_summary)}']
+    for rel in related_articles:
+        parts.append(f"RELATED ARTICLE: {rel['title']}\n{strip_leading_heading(rel['summary'])}")
+    try:
+        merged = query_llm([
+            {'role': 'system', 'content': MERGE_SYSTEM.format(n=limit)},
+            {'role': 'user', 'content': '\n\n'.join(parts)},
+        ])
+        return '\n'.join(line for line in merged.strip().split('\n') if line.strip())
+    except Exception as e:
+        print(f'  merge failed ({type(e).__name__}: {e}); keeping the un-merged lead summary')
+        return main_summary
 
 
 def process_csv_row(row):
@@ -242,23 +272,33 @@ def process_csv_row(row):
     if related_articles:
         print(f'Found {len(related_articles)} related substor{"y" if len(related_articles) == 1 else "ies"}')
 
+    # Collapse the lead and its related articles into one de-duplicated bullet set.
+    merged = merge_story_family(cleaned_name, summary, related_articles, is_main_story)
+    print('Merged summary:')
+    print(merged)
+
     return {
         'is_main': is_main_story,
         'category': category,
         'name': cleaned_name,
         'url': row['URL'],
-        'summary': summary,
+        'summary': merged,
         'related_articles': related_articles
     }
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--input', default=INPUT_CSV, help=f'input CSV (default: {INPUT_CSV})')
+    parser.add_argument('--output', default=OUTPUT_FILE, help=f'output markdown (default: {OUTPUT_FILE})')
+    args = parser.parse_args()
+
     # Initialize articles map: {category: ([main_stories], [lighting_stories])}
     articles_map = {category: ([], []) for category in _CATEGORIES}
     articles_map['other'] = ([], [])
 
     # Read and process CSV
-    csv_data = pd.read_csv(INPUT_CSV, encoding='utf-8')
+    csv_data = pd.read_csv(args.input, encoding='utf-8')
 
     print(f'Processing {len(csv_data)} articles...')
     for row_num, row in tqdm(csv_data.iterrows(), total=len(csv_data)):
@@ -287,7 +327,7 @@ if __name__ == "__main__":
 
     # Output results
     print(content)
-    with open(OUTPUT_FILE, 'wb') as output_file:
+    with open(args.output, 'wb') as output_file:
         output_file.write(content.encode('utf-8'))
 
-    print(f'\nPodcast notes saved to {OUTPUT_FILE}')
+    print(f'\nPodcast notes saved to {args.output}')
